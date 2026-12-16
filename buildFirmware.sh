@@ -44,6 +44,7 @@ done
 
 WIFI_SSID=""
 WIFI_PWD=""
+BLE_PIN=""
 
 cleanup() {
     echo
@@ -195,12 +196,36 @@ if [[ "$NEED_WIFI" == "1" ]]; then
     fi
 fi
 
+# ---------------------------------------------------------------------------
+# Bluetooth PIN
+# ---------------------------------------------------------------------------
+# Upstream's default (BLE_PIN_CODE=123456 on a board with a screen) is a random
+# PIN shown on the display. A custom PIN is compiled in and forced at boot, so
+# it replaces any PIN already saved on the device even without a chip erase.
+if [[ "$ENV_SUFFIX" == "companion_radio_ble" ]]; then
+    echo
+    echo "Bluetooth PIN: press Enter to use a random PIN shown on the device's screen,"
+    echo "or enter a fixed 6-digit PIN (100000-999999)."
+    while true; do
+        read -rp "Bluetooth PIN [default: random on screen]: " BLE_PIN
+        if [[ -z "$BLE_PIN" ]]; then
+            break
+        elif [[ "$BLE_PIN" =~ ^[1-9][0-9]{5}$ ]]; then
+            break
+        fi
+        echo -e "${RED}  PIN must be 6 digits from 100000 to 999999.${NC}"
+    done
+fi
+
 OUTPUT_NAME="meshcore-${ENV_PREFIX,,}-${MODE_TAG}-merged.bin"
 
 echo
 echo "  Board:      $BOARD_NAME"
 echo "  Connection: $MODE_NAME"
 [[ "$NEED_WIFI" == "1" ]] && echo "  SSID:       $WIFI_SSID"
+if [[ "$ENV_SUFFIX" == "companion_radio_ble" ]]; then
+    echo "  BT PIN:     ${BLE_PIN:-random (shown on screen)}"
+fi
 echo "  Region:     $REGION_NAME"
 echo "  Env:        $ENV_NAME"
 if [ -n "$MESHCORE_COMMIT" ]; then
@@ -276,6 +301,23 @@ with open(path, "w") as f:
     f.write(content)
 PYEOF
 
+if [ -n "${BLE_PIN:-}" ]; then
+    echo "Setting Bluetooth PIN..."
+    sed -i -E "s/-D BLE_PIN_CODE=[0-9]+/-D BLE_PIN_CODE=${BLE_PIN}/" variants/heltec_v*/platformio.ini
+    # Upstream only uses BLE_PIN_CODE when no PIN is saved on the device. Make
+    # the compiled-in PIN always win (and overwrite the saved one in memory) so
+    # it applies without a chip erase.
+    MAIN_CPP="examples/companion_radio/main.cpp"
+    PIN_CHECK='if (the_mesh.getNodePrefs()->ble_pin == 0) {'
+    if [ "$(grep -cF "$PIN_CHECK" "$MAIN_CPP")" != "1" ]; then
+        echo "Error: couldn't find the Bluetooth PIN check in ${MAIN_CPP};"
+        echo "       this MeshCore version isn't supported for a custom PIN."
+        exit 1
+    fi
+    sed -i 's|if (the_mesh\.getNodePrefs()->ble_pin == 0) {|the_mesh.getNodePrefs()->ble_pin = BLE_PIN_CODE; /* forced by flasher */ if (false) {|' "$MAIN_CPP"
+    grep -qF "/* forced by flasher */" "$MAIN_CPP" || { echo "Error: failed to patch ${MAIN_CPP}"; exit 1; }
+fi
+
 if [ "${NEED_WIFI}" = "1" ]; then
     echo "Embedding Wi-Fi credentials..."
     # Credentials go into a C header that is force-included into every
@@ -340,6 +382,7 @@ docker run --rm \
     -e WIFI_SSID \
     -e WIFI_PWD \
     -e NEED_WIFI="$NEED_WIFI" \
+    -e BLE_PIN="$BLE_PIN" \
     -e ENV_NAME="$ENV_NAME" \
     -e OUTPUT_NAME="$OUTPUT_NAME" \
     -e LORA_FREQ="$LORA_FREQ" \
@@ -464,7 +507,11 @@ esptool_docker --chip esp32s3 --port "$FLASH_PORT" --baud 921600 \
 echo
 echo -e "${GREEN}Flash complete!${NC}"
 if [[ "$ENV_SUFFIX" == "companion_radio_ble" ]]; then
-    echo "  Bluetooth: pair using the PIN shown on the device's screen."
+    if [[ -n "$BLE_PIN" ]]; then
+        echo "  Bluetooth: pair using PIN ${BLE_PIN}."
+    else
+        echo "  Bluetooth: pair using the PIN shown on the device's screen."
+    fi
 fi
 if [[ "$NEED_WIFI" == "1" ]]; then
     echo "  WiFi:      once it joins your network, connect over TCP to the device's IP, port 5000."

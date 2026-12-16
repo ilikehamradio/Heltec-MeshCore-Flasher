@@ -42,7 +42,7 @@ The V4 and V4 R8 use different pins, so the right build matters. If you choose t
 
 In **WiFi + Bluetooth** mode, both links are live, but use **one client at a time**. A client connected over both links at once gets every message twice.
 
-- **Bluetooth:** pair with the PIN shown on the device's screen.
+- **Bluetooth:** pair with the PIN shown on the device's screen, or with the fixed PIN you chose at build time. A custom PIN is forced at every boot, so it replaces any PIN already saved on the device, even if you don't erase it.
 - **WiFi:** connect your client over TCP to the device's IP address on port **5000**. Your router's client list shows the IP.
 
 ### Changing WiFi later (no reflash needed)
@@ -84,9 +84,10 @@ The script is interactive. It prompts you for:
 2. **Connection mode:** WiFi + Bluetooth, Bluetooth only, or WiFi only
 3. **LoRa region:** the frequency band for your country
 4. **WiFi SSID and password:** only when the mode uses WiFi. The password is masked as you type.
-5. **Confirmation** before the build starts
-6. **Flash:** optionally flash directly to a connected device, after a board check
-7. **Full chip erase:** optionally wipe the device before flashing
+5. **Bluetooth PIN:** only when the mode uses Bluetooth. Press Enter for a random PIN shown on the screen, or enter a fixed 6-digit PIN (100000–999999).
+6. **Confirmation** before the build starts
+7. **Flash:** optionally flash directly to a connected device, after a board check
+8. **Full chip erase:** optionally wipe the device before flashing
 
 The finished file is written to the directory you ran the script from. Its name follows the pattern `meshcore-<board>-<mode>-merged.bin`, for example `meshcore-heltec_v4-wifi-ble-merged.bin`.
 
@@ -111,11 +112,12 @@ The finished file is written to the directory you ran the script from. Its name 
 ## What the Script Does
 
 1. Checks that Docker is installed and the daemon is running
-2. Prompts for board, connection mode, region, WiFi credentials and confirmation
+2. Prompts for board, connection mode, region, WiFi credentials, Bluetooth PIN and confirmation
 3. Builds a `python:3.12-slim`-based Docker image containing Python, git, PlatformIO and esptool
 4. Runs a container that:
    - Clones MeshCore (latest or pinned commit)
    - Sets the default LoRa frequency, bandwidth and spreading factor
+   - If you chose a custom Bluetooth PIN, sets `BLE_PIN_CODE` and patches the companion firmware so that PIN overrides any PIN saved on the device
    - Writes your WiFi credentials to a temporary C header that's force-included into the build, so any characters in the SSID or password are escaped correctly
    - Compiles the matching upstream PlatformIO env, e.g. `heltec_v4_companion_radio_ble`
    - Merges the bootloader, partition table, `boot_app0` and firmware into one image with MeshCore's own `mergebin` target
