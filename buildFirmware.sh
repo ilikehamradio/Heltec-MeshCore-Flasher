@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Heltec MeshCore Flasher
+# Builds (and optionally flashes) MeshCore companion radio firmware for
+# Heltec WiFi LoRa 32 V3 and V4 boards, with WiFi, Bluetooth, or both.
 set -euo pipefail
 
 RED='\033[0;31m'
@@ -12,24 +15,35 @@ DOCKER_CTX="/tmp/meshcore_docker_$$"
 ORIGINAL_PWD="$PWD"
 MESHCORE_COMMIT=""
 
+usage() {
+    echo "Usage: $0 [--commit COMMIT]"
+}
+
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --commit|--c|-c)
             if [[ -z "${2:-}" ]]; then
                 echo "Error: --commit requires a value"
-                echo "Usage: $0 [--commit COMMIT]"
+                usage
                 exit 1
             fi
             MESHCORE_COMMIT="$2"
             shift 2
             ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
         *)
             echo "Unknown option: $1"
-            echo "Usage: $0 [--commit COMMIT]"
+            usage
             exit 1
             ;;
     esac
 done
+
+WIFI_SSID=""
+WIFI_PWD=""
 
 cleanup() {
     echo
@@ -58,11 +72,71 @@ check_docker() {
     fi
 }
 
-echo -e "${BLUE}==== MeshCore WiFi Firmware Builder (Docker) ====${NC}"
+echo -e "${BLUE}==== Heltec MeshCore Flasher (Docker) ====${NC}"
 echo
 
 check_docker
 
+# ---------------------------------------------------------------------------
+# Board
+# ---------------------------------------------------------------------------
+# BOARD_PSRAM is the embedded PSRAM size (MB) esptool should report for the
+# board's chip; it is used to catch a wrong board choice before flashing.
+echo "Select your board:"
+echo "  1) Heltec V3                     (ESP32-S3, OLED)"
+echo "  2) Heltec V4                     (2 MB PSRAM, OLED)"
+echo "  3) Heltec V4 with TFT display    (2 MB PSRAM, TFT)"
+echo "  4) Heltec V4 R8                  (8 MB PSRAM, OLED)"
+echo "  5) Heltec V4 R8 with TFT display (8 MB PSRAM, TFT)"
+echo
+echo "  Not sure which V4 you have? The PSRAM size is checked against the"
+echo "  connected board before flashing, and you're warned if it doesn't match."
+echo
+read -rp "Board [1-5, default: 1]: " BOARD_CHOICE
+case "${BOARD_CHOICE:-1}" in
+    1) ENV_PREFIX="Heltec_v3";        BOARD_NAME="Heltec V3";            BOARD_PSRAM="0" ;;
+    2) ENV_PREFIX="heltec_v4";        BOARD_NAME="Heltec V4";            BOARD_PSRAM="2" ;;
+    3) ENV_PREFIX="heltec_v4_tft";    BOARD_NAME="Heltec V4 (TFT)";      BOARD_PSRAM="2" ;;
+    4) ENV_PREFIX="heltec_v4_r8";     BOARD_NAME="Heltec V4 R8";         BOARD_PSRAM="8" ;;
+    5) ENV_PREFIX="heltec_v4_r8_tft"; BOARD_NAME="Heltec V4 R8 (TFT)";   BOARD_PSRAM="8" ;;
+    *)
+        echo -e "${RED}Invalid selection.${NC}"
+        exit 1
+        ;;
+esac
+echo "  Board: $BOARD_NAME"
+
+# ---------------------------------------------------------------------------
+# Connection mode
+# ---------------------------------------------------------------------------
+# Upstream's *_companion_radio_ble envs compile in both the Bluetooth and the
+# WiFi (TCP) interface; WiFi only starts when an SSID is set. So:
+#   both      -> BLE env + WiFi credentials
+#   ble only  -> BLE env, no credentials (WiFi stays off; can be set later)
+#   wifi only -> WiFi env + WiFi credentials
+echo
+echo "Select how your phone/computer will connect to the radio:"
+echo "  1) WiFi + Bluetooth  (connect with either, one at a time)"
+echo "  2) Bluetooth only"
+echo "  3) WiFi only"
+echo
+read -rp "Connection [1-3, default: 1]: " MODE_CHOICE
+case "${MODE_CHOICE:-1}" in
+    1) ENV_SUFFIX="companion_radio_ble";  MODE_NAME="WiFi + Bluetooth"; MODE_TAG="wifi-ble"; NEED_WIFI=1 ;;
+    2) ENV_SUFFIX="companion_radio_ble";  MODE_NAME="Bluetooth only";   MODE_TAG="ble";      NEED_WIFI=0 ;;
+    3) ENV_SUFFIX="companion_radio_wifi"; MODE_NAME="WiFi only";        MODE_TAG="wifi";     NEED_WIFI=1 ;;
+    *)
+        echo -e "${RED}Invalid selection.${NC}"
+        exit 1
+        ;;
+esac
+ENV_NAME="${ENV_PREFIX}_${ENV_SUFFIX}"
+echo "  Connection: $MODE_NAME"
+
+# ---------------------------------------------------------------------------
+# LoRa region
+# ---------------------------------------------------------------------------
+echo
 echo "Select your LoRa region:"
 echo "  1) USA / Canada                (910.525 MHz)"
 echo "  2) USA / Canada (alternate 1)  (907.875 MHz)"
@@ -88,33 +162,53 @@ case "${REGION_CHOICE:-1}" in
 esac
 echo "  Region: $REGION_NAME ($LORA_FREQ MHz, BW=${LORA_BW} kHz, SF=${LORA_SF})"
 
-echo
-read -rp "Enter WiFi SSID: " WIFI_SSID
-printf "Enter WiFi Password: "
-WIFI_PWD=""
-while IFS= read -r -n 1 -s char; do
-    if [[ -z "$char" ]]; then
-        break
-    elif [[ "$char" == $'\x7f' || "$char" == $'\b' ]]; then
-        if [[ -n "$WIFI_PWD" ]]; then
-            WIFI_PWD="${WIFI_PWD:0:-1}"
-            printf '\b \b'
+# ---------------------------------------------------------------------------
+# WiFi credentials
+# ---------------------------------------------------------------------------
+if [[ "$NEED_WIFI" == "1" ]]; then
+    echo
+    while [[ -z "$WIFI_SSID" ]]; do
+        read -rp "Enter WiFi SSID: " WIFI_SSID
+        if [[ ${#WIFI_SSID} -gt 32 ]]; then
+            echo -e "${RED}  SSID must be 32 characters or fewer.${NC}"
+            WIFI_SSID=""
         fi
-    else
-        WIFI_PWD+="$char"
-        printf '*'
+    done
+    printf "Enter WiFi Password: "
+    while IFS= read -r -n 1 -s char; do
+        if [[ -z "$char" ]]; then
+            break
+        elif [[ "$char" == $'\x7f' || "$char" == $'\b' ]]; then
+            if [[ -n "$WIFI_PWD" ]]; then
+                WIFI_PWD="${WIFI_PWD:0:-1}"
+                printf '\b \b'
+            fi
+        else
+            WIFI_PWD+="$char"
+            printf '*'
+        fi
+    done
+    echo
+    if [[ ${#WIFI_PWD} -gt 63 ]]; then
+        echo -e "${RED}Error: WiFi password must be 63 characters or fewer.${NC}"
+        exit 1
     fi
-done
-echo
-echo
-
-echo "  SSID:   $WIFI_SSID"
-echo "  Region: $REGION_NAME"
-if [ -n "$MESHCORE_COMMIT" ]; then
-    echo "  Commit: $MESHCORE_COMMIT"
-else
-    echo "  Commit: latest"
 fi
+
+OUTPUT_NAME="meshcore-${ENV_PREFIX,,}-${MODE_TAG}-merged.bin"
+
+echo
+echo "  Board:      $BOARD_NAME"
+echo "  Connection: $MODE_NAME"
+[[ "$NEED_WIFI" == "1" ]] && echo "  SSID:       $WIFI_SSID"
+echo "  Region:     $REGION_NAME"
+echo "  Env:        $ENV_NAME"
+if [ -n "$MESHCORE_COMMIT" ]; then
+    echo "  Commit:     $MESHCORE_COMMIT"
+else
+    echo "  Commit:     latest"
+fi
+echo "  Output:     $OUTPUT_NAME"
 read -rp "Continue build? (y/N): " CONFIRM
 if [[ ! "$CONFIRM" =~ ^[Yy]$ ]]; then
     echo "Aborted."
@@ -144,9 +238,8 @@ cat > "$DOCKER_CTX/build_inner.sh" <<'INNER_EOF'
 set -euo pipefail
 
 MESHCORE_REPO="https://github.com/ripplebiz/MeshCore.git"
-ENV_NAME="Heltec_v3_companion_radio_wifi"
 BUILD_DIR="/tmp/meshcore_build"
-PLATFORMIO_INI="variants/heltec_v3/platformio.ini"
+CREDS_HEADER="/tmp/wifi_creds.h"
 
 if [ -z "${MESHCORE_COMMIT:-}" ]; then
     echo "Fetching latest MeshCore commit..."
@@ -161,68 +254,71 @@ git clone "$MESHCORE_REPO" "$BUILD_DIR"
 cd "$BUILD_DIR"
 git checkout --detach "$MESHCORE_COMMIT"
 
-if [ ! -f "$PLATFORMIO_INI" ]; then
-    echo "Error: ${PLATFORMIO_INI} not found in cloned repository."
+# Confirm the requested env exists in this MeshCore version.
+if ! grep -rqs "^\[env:${ENV_NAME}\]" platformio.ini variants/*/platformio.ini; then
+    echo "Error: PlatformIO env '${ENV_NAME}' not found in this MeshCore version."
+    echo "       (Heltec V4 support and the combined WiFi + Bluetooth build need a recent commit.)"
     exit 1
 fi
-
-echo "Embedding Wi-Fi credentials..."
-python3 - "$PLATFORMIO_INI" <<'PYEOF'
-import os, sys
-path = sys.argv[1]
-ssid = os.environ["WIFI_SSID"]
-pwd  = os.environ["WIFI_PWD"]
-with open(path, "r") as f:
-    content = f.read()
-content = content.replace("myssid", ssid).replace("mypwd", pwd)
-with open(path, "w") as f:
-    f.write(content)
-PYEOF
 
 echo "Setting LoRa region..."
-python3 - "$PLATFORMIO_INI" <<'PYEOF'
+# The default radio params live in the root platformio.ini ([arduino_base]).
+python3 - platformio.ini <<'PYEOF'
 import os, sys, re
 path = sys.argv[1]
-freq = os.environ["LORA_FREQ"]
-bw   = os.environ["LORA_BW"]
-sf   = os.environ["LORA_SF"]
-with open(path, "r") as f:
+with open(path) as f:
     content = f.read()
-content = re.sub(r'-D LORA_FREQ=[\d.]+', f'-D LORA_FREQ={freq}', content)
-content = re.sub(r'-D LORA_BW=[\d.]+',   f'-D LORA_BW={bw}',     content)
-content = re.sub(r'-D LORA_SF=[\d.]+',   f'-D LORA_SF={sf}',     content)
+for key in ("LORA_FREQ", "LORA_BW", "LORA_SF"):
+    content, n = re.subn(rf'-D {key}=[\d.]+', f'-D {key}={os.environ[key]}', content)
+    if n == 0:
+        sys.exit(f"Error: could not find -D {key} in {path}")
 with open(path, "w") as f:
     f.write(content)
 PYEOF
 
-unset WIFI_PWD
+if [ "${NEED_WIFI}" = "1" ]; then
+    echo "Embedding Wi-Fi credentials..."
+    # Credentials go into a C header that is force-included into every
+    # translation unit, so any character in the SSID/password is escaped
+    # correctly instead of passing through PlatformIO's flag parsing.
+    python3 - "$CREDS_HEADER" <<'PYEOF'
+import os, sys
+def c_str(s):
+    out = []
+    for b in s.encode("utf-8"):
+        c = chr(b)
+        if c in '"\\':
+            out.append("\\" + c)
+        elif 0x20 <= b < 0x7f and c != "?":   # '?' escaped to avoid trigraphs
+            out.append(c)
+        else:
+            out.append("\\%03o" % b)
+    return '"' + "".join(out) + '"'
+with open(sys.argv[1], "w") as f:
+    f.write("#pragma once\n")
+    f.write("#undef WIFI_SSID\n#undef WIFI_PWD\n")
+    f.write(f"#define WIFI_SSID {c_str(os.environ['WIFI_SSID'])}\n")
+    f.write(f"#define WIFI_PWD {c_str(os.environ['WIFI_PWD'])}\n")
+PYEOF
+    unset WIFI_PWD WIFI_SSID
+    # Drop the placeholder -D WIFI_SSID / -D WIFI_PWD flags so they don't clash.
+    sed -i -E "/^\s*-D WIFI_(SSID|PWD)=/d" variants/heltec_v*/platformio.ini
+    export PLATFORMIO_BUILD_FLAGS="-include ${CREDS_HEADER}"
+fi
 
-echo "Building firmware (this may take a while on first run)..."
+echo "Building firmware for ${ENV_NAME} (this may take a while on first run)..."
+export MERGED_BIN_PATH="/output/${OUTPUT_NAME}"
 pio run -e "$ENV_NAME"
+pio run -e "$ENV_NAME" -t mergebin
 
-BUILD_OUT=".pio/build/${ENV_NAME}"
-if [ ! -f "${BUILD_OUT}/firmware.bin" ]; then
-    echo "Build finished but firmware.bin was not found."
-    ls -la "${BUILD_OUT}/" 2>/dev/null || echo "(directory not found)"
+rm -f "$CREDS_HEADER"
+
+if [ ! -f "$MERGED_BIN_PATH" ]; then
+    echo "Build finished but ${MERGED_BIN_PATH} was not produced."
     exit 1
 fi
-
-BOOT_APP0=$(find /root/.platformio/packages/framework-arduinoespressif32 \
-    -name "boot_app0.bin" 2>/dev/null | head -1)
-if [ -z "$BOOT_APP0" ]; then
-    echo "Error: boot_app0.bin not found in PlatformIO packages."
-    exit 1
-fi
-
-echo "Merging bootloader + partitions + boot_app0 + firmware..."
-python3 -m esptool --chip esp32s3 merge-bin \
-    --output /output/firmware-merged.bin \
-    0x00000 "${BUILD_OUT}/bootloader.bin" \
-    0x08000 "${BUILD_OUT}/partitions.bin" \
-    0x0e000 "$BOOT_APP0" \
-    0x10000 "${BUILD_OUT}/firmware.bin"
-
-echo "Merged firmware written to /output/firmware-merged.bin"
+chown "${HOST_UID}:${HOST_GID}" "$MERGED_BIN_PATH" 2>/dev/null || true
+echo "Merged firmware written to ${MERGED_BIN_PATH}"
 INNER_EOF
 
 # ---------------------------------------------------------------------------
@@ -234,27 +330,36 @@ docker build -t "$IMAGE_TAG" "$DOCKER_CTX"
 
 # ---------------------------------------------------------------------------
 # Run build container  (--rm auto-removes the container on exit)
+# Secrets are passed via exported env vars (-e NAME without a value) so they
+# don't appear in the host's process list.
 # ---------------------------------------------------------------------------
 echo
 echo -e "${YELLOW}Building firmware inside container...${NC}"
+export WIFI_SSID WIFI_PWD
 docker run --rm \
-    -e WIFI_SSID="$WIFI_SSID" \
-    -e WIFI_PWD="$WIFI_PWD" \
+    -e WIFI_SSID \
+    -e WIFI_PWD \
+    -e NEED_WIFI="$NEED_WIFI" \
+    -e ENV_NAME="$ENV_NAME" \
+    -e OUTPUT_NAME="$OUTPUT_NAME" \
     -e LORA_FREQ="$LORA_FREQ" \
     -e LORA_BW="$LORA_BW" \
     -e LORA_SF="$LORA_SF" \
     -e MESHCORE_COMMIT="$MESHCORE_COMMIT" \
+    -e HOST_UID="$(id -u)" \
+    -e HOST_GID="$(id -g)" \
     -v "${ORIGINAL_PWD}:/output" \
     "$IMAGE_TAG"
+unset WIFI_SSID WIFI_PWD
 
-if [ ! -f "${ORIGINAL_PWD}/firmware-merged.bin" ]; then
-    echo -e "${RED}Error: firmware-merged.bin was not produced.${NC}"
+if [ ! -f "${ORIGINAL_PWD}/${OUTPUT_NAME}" ]; then
+    echo -e "${RED}Error: ${OUTPUT_NAME} was not produced.${NC}"
     exit 1
 fi
 
 echo
 echo -e "${GREEN}Build successful!${NC}"
-echo "  Merged firmware → ${ORIGINAL_PWD}/firmware-merged.bin"
+echo "  Merged firmware → ${ORIGINAL_PWD}/${OUTPUT_NAME}"
 
 # ---------------------------------------------------------------------------
 # Optional flash (runs esptool inside Docker via --device passthrough)
@@ -263,7 +368,7 @@ echo
 read -rp "Flash firmware to device now? (y/N): " FLASH_CONFIRM
 if [[ ! "$FLASH_CONFIRM" =~ ^[Yy]$ ]]; then
     echo
-    echo -e "${GREEN}Firmware saved to:${NC} ${ORIGINAL_PWD}/firmware-merged.bin"
+    echo -e "${GREEN}Firmware saved to:${NC} ${ORIGINAL_PWD}/${OUTPUT_NAME}"
     echo
     echo -e "${GREEN}Done.${NC}"
     exit 0
@@ -278,7 +383,7 @@ done
 
 if [ ${#PORTS[@]} -eq 0 ]; then
     echo -e "${RED}No serial ports detected. Is the device plugged in?${NC}"
-    echo "  Firmware is still available at: ${ORIGINAL_PWD}/firmware-merged.bin"
+    echo "  Firmware is still available at: ${ORIGINAL_PWD}/${OUTPUT_NAME}"
     exit 1
 elif [ ${#PORTS[@]} -eq 1 ]; then
     FLASH_PORT="${PORTS[0]}"
@@ -289,20 +394,12 @@ else
         echo "    $((i+1))) ${PORTS[$i]}"
     done
     read -rp "  Select port number [1-${#PORTS[@]}]: " PORT_NUM
-    PORT_IDX=$((PORT_NUM - 1))
-    if [ "$PORT_IDX" -lt 0 ] || [ "$PORT_IDX" -ge "${#PORTS[@]}" ]; then
+    if ! [[ "$PORT_NUM" =~ ^[0-9]+$ ]] || [ "$PORT_NUM" -lt 1 ] || [ "$PORT_NUM" -gt "${#PORTS[@]}" ]; then
         echo -e "${RED}Invalid selection.${NC}"
         exit 1
     fi
-    FLASH_PORT="${PORTS[$PORT_IDX]}"
+    FLASH_PORT="${PORTS[$((PORT_NUM - 1))]}"
 fi
-
-echo
-read -rp "Full chip erase before flashing? Clears all settings/config (y/N): " ERASE_CONFIRM
-
-echo
-echo -e "${YELLOW}  If the device doesn't respond, hold BOOT and press RESET, then retry.${NC}"
-echo
 
 esptool_docker() {
     docker run --rm \
@@ -313,9 +410,48 @@ esptool_docker() {
         -m esptool "$@"
 }
 
+echo
+echo -e "${YELLOW}  If the device doesn't respond, hold BOOT and press RESET, then retry.${NC}"
+
+# Sanity-check the board: compare the chip's embedded PSRAM with the selection.
+echo
+echo -e "${YELLOW}Checking connected board...${NC}"
+CHIP_INFO=$(esptool_docker --chip esp32s3 --port "$FLASH_PORT" flash-id 2>&1 || true)
+if grep -q "Embedded PSRAM" <<<"$CHIP_INFO"; then
+    DETECTED_PSRAM=$(grep -oE "Embedded PSRAM [0-9]+MB" <<<"$CHIP_INFO" | grep -oE "[0-9]+" | head -1)
+elif grep -qiE "Features:" <<<"$CHIP_INFO"; then
+    DETECTED_PSRAM="0"
+else
+    DETECTED_PSRAM=""
+fi
+
+if [ -z "$DETECTED_PSRAM" ]; then
+    echo -e "${YELLOW}  Couldn't read chip info; skipping the board check.${NC}"
+elif [ "$DETECTED_PSRAM" != "$BOARD_PSRAM" ]; then
+    case "$DETECTED_PSRAM" in
+        0) GUESS="Heltec V3" ;;
+        2) GUESS="Heltec V4" ;;
+        8) GUESS="Heltec V4 R8" ;;
+        *) GUESS="unknown board" ;;
+    esac
+    echo -e "${RED}  Warning: the connected chip has ${DETECTED_PSRAM} MB PSRAM, which looks like a ${GUESS},${NC}"
+    echo -e "${RED}  but you built for ${BOARD_NAME}. Flashing the wrong build may not boot.${NC}"
+    read -rp "  Flash anyway? (y/N): " MISMATCH_CONFIRM
+    if [[ ! "$MISMATCH_CONFIRM" =~ ^[Yy]$ ]]; then
+        echo "Aborted. Re-run and pick the board that matches."
+        exit 1
+    fi
+else
+    echo -e "${GREEN}  Board looks right (${DETECTED_PSRAM} MB PSRAM).${NC}"
+fi
+
+echo
+read -rp "Full chip erase before flashing? Clears all settings/config (y/N): " ERASE_CONFIRM
+echo
+
 if [[ "$ERASE_CONFIRM" =~ ^[Yy]$ ]]; then
     echo -e "${YELLOW}Erasing flash on ${FLASH_PORT}...${NC}"
-    esptool_docker --chip esp32s3 --port "$FLASH_PORT" --baud 921600 erase_flash
+    esptool_docker --chip esp32s3 --port "$FLASH_PORT" --baud 921600 erase-flash
     echo
     echo -e "${GREEN}Erase complete.${NC}"
     echo
@@ -323,9 +459,15 @@ fi
 
 echo -e "${YELLOW}Flashing to ${FLASH_PORT}...${NC}"
 esptool_docker --chip esp32s3 --port "$FLASH_PORT" --baud 921600 \
-    write_flash 0x0 /output/firmware-merged.bin
+    write-flash 0x0 "/output/${OUTPUT_NAME}"
 
 echo
 echo -e "${GREEN}Flash complete!${NC}"
+if [[ "$ENV_SUFFIX" == "companion_radio_ble" ]]; then
+    echo "  Bluetooth: pair using the PIN shown on the device's screen."
+fi
+if [[ "$NEED_WIFI" == "1" ]]; then
+    echo "  WiFi:      once it joins your network, connect over TCP to the device's IP, port 5000."
+fi
 echo
 echo -e "${GREEN}Done.${NC}"
