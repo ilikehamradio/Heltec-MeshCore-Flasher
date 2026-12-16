@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Heltec MeshCore Flasher
-# Builds (and optionally flashes) MeshCore companion radio firmware for
-# Heltec WiFi LoRa 32 V3 and V4 boards, with WiFi, Bluetooth, or both.
+# Builds (and optionally flashes) MeshCore firmware for Heltec WiFi LoRa 32 V3
+# and V4 boards: a companion radio (WiFi, Bluetooth, or both), a repeater, an
+# MQTT observer, or a repeater that is also an observer.
 set -euo pipefail
 
 RED='\033[0;31m'
@@ -15,8 +16,18 @@ DOCKER_CTX="/tmp/meshcore_docker_$$"
 ORIGINAL_PWD="$PWD"
 MESHCORE_COMMIT=""
 
+# Firmware sources. Companion and plain repeater builds use upstream MeshCore;
+# observer builds use agessaman's MQTT observer fork, which adds the MQTT
+# bridge (and its TennMesh/NashMesh broker presets) to the repeater firmware.
+UPSTREAM_REPO="https://github.com/ripplebiz/MeshCore.git"
+UPSTREAM_BRANCH="main"
+OBSERVER_REPO="https://github.com/agessaman/MeshCore.git"
+OBSERVER_BRANCH="observer-firmware"
+
 usage() {
     echo "Usage: $0 [--commit COMMIT]"
+    echo "  --commit, -c  Build from a specific commit of the firmware source"
+    echo "                (upstream MeshCore, or the observer fork for observer builds)."
 }
 
 while [[ $# -gt 0 ]]; do
@@ -45,6 +56,8 @@ done
 WIFI_SSID=""
 WIFI_PWD=""
 BLE_PIN=""
+ADMIN_PWD=""
+CONFIG_CMDS=""
 
 cleanup() {
     echo
@@ -55,7 +68,7 @@ cleanup() {
             || echo -e "${RED}  Failed to remove image: ${IMAGE_TAG}${NC}"
     fi
     rm -rf "$DOCKER_CTX"
-    unset WIFI_SSID WIFI_PWD 2>/dev/null || true
+    unset WIFI_SSID WIFI_PWD ADMIN_PWD CONFIG_CMDS 2>/dev/null || true
 }
 trap cleanup EXIT
 
@@ -73,6 +86,39 @@ check_docker() {
     fi
 }
 
+# read_secret PROMPT VAR: read a line without echoing it, printing * per char.
+read_secret() {
+    local prompt="$1" __var="$2" value="" char
+    printf "%s" "$prompt"
+    while IFS= read -r -n 1 -s char; do
+        if [[ -z "$char" ]]; then
+            break
+        elif [[ "$char" == $'\x7f' || "$char" == $'\b' ]]; then
+            if [[ -n "$value" ]]; then
+                value="${value:0:-1}"
+                printf '\b \b'
+            fi
+        else
+            value+="$char"
+            printf '*'
+        fi
+    done
+    echo
+    printf -v "$__var" '%s' "$value"
+}
+
+# ask_yn PROMPT DEFAULT(y|n): returns 0 for yes.
+ask_yn() {
+    local reply
+    if [[ "$2" == "y" ]]; then
+        read -rp "$1 (Y/n): " reply
+        [[ ! "$reply" =~ ^[Nn]$ ]]
+    else
+        read -rp "$1 (y/N): " reply
+        [[ "$reply" =~ ^[Yy]$ ]]
+    fi
+}
+
 echo -e "${BLUE}==== Heltec MeshCore Flasher (Docker) ====${NC}"
 echo
 
@@ -83,6 +129,8 @@ check_docker
 # ---------------------------------------------------------------------------
 # BOARD_PSRAM is the embedded PSRAM size (MB) esptool should report for the
 # board's chip; it is used to catch a wrong board choice before flashing.
+# BOARD_USB_IDS are the USB vendor:product IDs the board shows up as, used to
+# pick out the Heltec among the connected serial ports.
 echo "Select your board:"
 echo "  1) Heltec V3                     (ESP32-S3, OLED)"
 echo "  2) Heltec V4                     (2 MB PSRAM, OLED)"
@@ -105,69 +153,250 @@ case "${BOARD_CHOICE:-1}" in
         exit 1
         ;;
 esac
+if [[ "$ENV_PREFIX" == "Heltec_v3" ]]; then
+    # CP2102 USB-UART bridge (some later V3 revisions use a CH9102).
+    BOARD_USB_IDS="10c4:ea60 1a86:55d4"
+else
+    # The V4 uses the ESP32-S3's built-in USB.
+    BOARD_USB_IDS="303a:1001"
+fi
 echo "  Board: $BOARD_NAME"
 
 # ---------------------------------------------------------------------------
-# Connection mode
+# Role
 # ---------------------------------------------------------------------------
-# Upstream's *_companion_radio_ble envs compile in both the Bluetooth and the
-# WiFi (TCP) interface; WiFi only starts when an SSID is set. So:
-#   both      -> BLE env + WiFi credentials
-#   ble only  -> BLE env, no credentials (WiFi stays off; can be set later)
-#   wifi only -> WiFi env + WiFi credentials
 echo
-echo "Select how your phone/computer will connect to the radio:"
-echo "  1) WiFi + Bluetooth  (connect with either, one at a time)"
-echo "  2) Bluetooth only"
-echo "  3) WiFi only"
+echo "What will this radio be?"
+echo "  1) Companion  (your phone/computer connects to it to send and receive)"
+echo "  2) Repeater   (stands alone and extends the mesh; can also be an observer)"
 echo
-read -rp "Connection [1-3, default: 1]: " MODE_CHOICE
-case "${MODE_CHOICE:-1}" in
-    1) ENV_SUFFIX="companion_radio_ble";  MODE_NAME="WiFi + Bluetooth"; MODE_TAG="wifi-ble"; NEED_WIFI=1 ;;
-    2) ENV_SUFFIX="companion_radio_ble";  MODE_NAME="Bluetooth only";   MODE_TAG="ble";      NEED_WIFI=0 ;;
-    3) ENV_SUFFIX="companion_radio_wifi"; MODE_NAME="WiFi only";        MODE_TAG="wifi";     NEED_WIFI=1 ;;
+read -rp "Role [1-2, default: 1]: " ROLE_CHOICE
+case "${ROLE_CHOICE:-1}" in
+    1) ROLE="companion" ;;
+    2)
+        echo
+        echo "Select the repeater type:"
+        echo "  1) Repeater + observer  (repeats, and uploads what it hears to MQTT)"
+        echo "  2) Repeater only"
+        echo "  3) Observer only        (uploads to MQTT, does not repeat)"
+        echo
+        read -rp "Repeater type [1-3, default: 1]: " REP_CHOICE
+        case "${REP_CHOICE:-1}" in
+            1) ROLE="observer_repeater" ;;
+            2) ROLE="repeater" ;;
+            3) ROLE="observer" ;;
+            *)
+                echo -e "${RED}Invalid selection.${NC}"
+                exit 1
+                ;;
+        esac
+        ;;
     *)
         echo -e "${RED}Invalid selection.${NC}"
         exit 1
         ;;
 esac
-ENV_NAME="${ENV_PREFIX}_${ENV_SUFFIX}"
-echo "  Connection: $MODE_NAME"
 
-# ---------------------------------------------------------------------------
-# LoRa region
-# ---------------------------------------------------------------------------
-echo
-echo "Select your LoRa region:"
-echo "  1) USA / Canada                (910.525 MHz)"
-echo "  2) USA / Canada (alternate 1)  (907.875 MHz)"
-echo "  3) USA / Canada (alternate 2)  (927.875 MHz)"
-echo "  4) Europe / UK                 (869.525 MHz)"
-echo "  5) Europe (alternate)          (868.731 MHz)"
-echo "  6) Australia / New Zealand     (915.8 MHz)"
-echo "  7) New Zealand (alternate)     (917.375 MHz)"
-echo
-read -rp "Region [1-7, default: 1]: " REGION_CHOICE
-case "${REGION_CHOICE:-1}" in
-    1) LORA_FREQ="910.525";     LORA_BW="250"; LORA_SF="11"; REGION_NAME="USA/Canada" ;;
-    2) LORA_FREQ="907.875";     LORA_BW="250"; LORA_SF="11"; REGION_NAME="USA/Canada (alt 1)" ;;
-    3) LORA_FREQ="927.875";     LORA_BW="250"; LORA_SF="11"; REGION_NAME="USA/Canada (alt 2)" ;;
-    4) LORA_FREQ="869.525";     LORA_BW="250"; LORA_SF="11"; REGION_NAME="Europe/UK" ;;
-    5) LORA_FREQ="868.731018";  LORA_BW="250"; LORA_SF="11"; REGION_NAME="Europe (alt)" ;;
-    6) LORA_FREQ="915.8";       LORA_BW="250"; LORA_SF="11"; REGION_NAME="Australia/NZ" ;;
-    7) LORA_FREQ="917.375";     LORA_BW="250"; LORA_SF="11"; REGION_NAME="New Zealand (alt)" ;;
-    *)
-        echo -e "${RED}Invalid selection.${NC}"
-        exit 1
+IS_OBSERVER=0
+[[ "$ROLE" == observer* ]] && IS_OBSERVER=1
+
+FW_REPO="$UPSTREAM_REPO"
+FW_BRANCH="$UPSTREAM_BRANCH"
+NEED_WIFI=0
+EMBED_WIFI=0
+ENV_SUFFIX=""
+
+case "$ROLE" in
+    companion)
+        ROLE_NAME="Companion"
+        ;;
+    repeater)
+        ROLE_NAME="Repeater"
+        ENV_SUFFIX="repeater"; MODE_TAG="repeater"
+        ;;
+    observer_repeater)
+        ROLE_NAME="Repeater + observer"
+        ENV_SUFFIX="repeater_observer_mqtt"; MODE_TAG="observer-repeater"
+        ;;
+    observer)
+        ROLE_NAME="Observer only (no repeating)"
+        ENV_SUFFIX="repeater_observer_mqtt"; MODE_TAG="observer"
         ;;
 esac
-echo "  Region: $REGION_NAME ($LORA_FREQ MHz, BW=${LORA_BW} kHz, SF=${LORA_SF})"
+if [[ "$IS_OBSERVER" == "1" ]]; then
+    FW_REPO="$OBSERVER_REPO"
+    FW_BRANCH="$OBSERVER_BRANCH"
+    NEED_WIFI=1
+    if [[ "$ENV_PREFIX" == "heltec_v4_tft" ]]; then
+        echo -e "${RED}The observer firmware has no build for the Heltec V4 with TFT display.${NC}"
+        echo "  Pick \"Repeater only\", or a V4 R8 TFT / OLED board if that's what you have."
+        exit 1
+    fi
+fi
+echo "  Role: $ROLE_NAME"
+
+if [[ "$ROLE" == "companion" ]]; then
+    # -----------------------------------------------------------------------
+    # Connection mode
+    # -----------------------------------------------------------------------
+    # Upstream's *_companion_radio_ble envs compile in both the Bluetooth and
+    # the WiFi (TCP) interface; WiFi only starts when an SSID is set. So:
+    #   both      -> BLE env + WiFi credentials
+    #   ble only  -> BLE env, no credentials (WiFi stays off; can be set later)
+    #   wifi only -> WiFi env + WiFi credentials
+    echo
+    echo "Select how your phone/computer will connect to the radio:"
+    echo "  1) WiFi + Bluetooth  (connect with either, one at a time)"
+    echo "  2) Bluetooth only"
+    echo "  3) WiFi only"
+    echo
+    read -rp "Connection [1-3, default: 1]: " MODE_CHOICE
+    case "${MODE_CHOICE:-1}" in
+        1) ENV_SUFFIX="companion_radio_ble";  MODE_NAME="WiFi + Bluetooth"; MODE_TAG="wifi-ble"; NEED_WIFI=1 ;;
+        2) ENV_SUFFIX="companion_radio_ble";  MODE_NAME="Bluetooth only";   MODE_TAG="ble";      NEED_WIFI=0 ;;
+        3) ENV_SUFFIX="companion_radio_wifi"; MODE_NAME="WiFi only";        MODE_TAG="wifi";     NEED_WIFI=1 ;;
+        *)
+            echo -e "${RED}Invalid selection.${NC}"
+            exit 1
+            ;;
+    esac
+    EMBED_WIFI="$NEED_WIFI"
+    echo "  Connection: $MODE_NAME"
+
+    # -----------------------------------------------------------------------
+    # LoRa region
+    # -----------------------------------------------------------------------
+    echo
+    echo "Select your LoRa region:"
+    echo "  1) USA / Canada                (910.525 MHz)"
+    echo "  2) USA / Canada (alternate 1)  (907.875 MHz)"
+    echo "  3) USA / Canada (alternate 2)  (927.875 MHz)"
+    echo "  4) Europe / UK                 (869.525 MHz)"
+    echo "  5) Europe (alternate)          (868.731 MHz)"
+    echo "  6) Australia / New Zealand     (915.8 MHz)"
+    echo "  7) New Zealand (alternate)     (917.375 MHz)"
+    echo
+    read -rp "Region [1-7, default: 1]: " REGION_CHOICE
+    case "${REGION_CHOICE:-1}" in
+        1) LORA_FREQ="910.525";     LORA_BW="250"; LORA_SF="11"; REGION_NAME="USA/Canada" ;;
+        2) LORA_FREQ="907.875";     LORA_BW="250"; LORA_SF="11"; REGION_NAME="USA/Canada (alt 1)" ;;
+        3) LORA_FREQ="927.875";     LORA_BW="250"; LORA_SF="11"; REGION_NAME="USA/Canada (alt 2)" ;;
+        4) LORA_FREQ="869.525";     LORA_BW="250"; LORA_SF="11"; REGION_NAME="Europe/UK" ;;
+        5) LORA_FREQ="868.731018";  LORA_BW="250"; LORA_SF="11"; REGION_NAME="Europe (alt)" ;;
+        6) LORA_FREQ="915.8";       LORA_BW="250"; LORA_SF="11"; REGION_NAME="Australia/NZ" ;;
+        7) LORA_FREQ="917.375";     LORA_BW="250"; LORA_SF="11"; REGION_NAME="New Zealand (alt)" ;;
+        *)
+            echo -e "${RED}Invalid selection.${NC}"
+            exit 1
+            ;;
+    esac
+    LORA_CR=""
+    echo "  Region: $REGION_NAME ($LORA_FREQ MHz, BW=${LORA_BW} kHz, SF=${LORA_SF})"
+else
+    # -----------------------------------------------------------------------
+    # Repeater / observer identity
+    # -----------------------------------------------------------------------
+    case "$ROLE" in
+        repeater) DEFAULT_NODE_NAME="Heltec Repeater" ;;
+        *)        DEFAULT_NODE_NAME="Heltec Observer" ;;
+    esac
+    echo
+    while true; do
+        read -rp "Node name [default: ${DEFAULT_NODE_NAME}]: " NODE_NAME
+        NODE_NAME="${NODE_NAME:-$DEFAULT_NODE_NAME}"
+        if [[ $(printf '%s' "$NODE_NAME" | wc -c) -gt 31 ]]; then
+            echo -e "${RED}  Name must be 31 bytes or fewer.${NC}"
+        else
+            break
+        fi
+    done
+
+    echo
+    echo "Admin password: used to log in to the repeater remotely from the MeshCore app."
+    while true; do
+        read_secret "Admin password (1-15 characters): " ADMIN_PWD
+        if [[ -z "$ADMIN_PWD" || $(printf '%s' "$ADMIN_PWD" | wc -c) -gt 15 ]]; then
+            echo -e "${RED}  Password must be 1 to 15 characters.${NC}"
+            continue
+        fi
+        read_secret "Confirm admin password: " ADMIN_PWD2
+        if [[ "$ADMIN_PWD" != "$ADMIN_PWD2" ]]; then
+            echo -e "${RED}  Passwords don't match.${NC}"
+            continue
+        fi
+        unset ADMIN_PWD2
+        break
+    done
+
+    echo
+    echo "Location shown on maps (optional). Press Enter to skip."
+    NODE_LAT=""; NODE_LON=""
+    while true; do
+        read -rp "Latitude  (e.g. 35.9259): " NODE_LAT
+        [[ -z "$NODE_LAT" ]] && break
+        [[ "$NODE_LAT" =~ ^-?[0-9]{1,2}(\.[0-9]+)?$ ]] && break
+        echo -e "${RED}  Enter a decimal latitude, e.g. 35.9259${NC}"
+    done
+    if [[ -n "$NODE_LAT" ]]; then
+        while true; do
+            read -rp "Longitude (e.g. -85.4641): " NODE_LON
+            [[ "$NODE_LON" =~ ^-?[0-9]{1,3}(\.[0-9]+)?$ ]] && break
+            echo -e "${RED}  Enter a decimal longitude, e.g. -85.4641${NC}"
+        done
+    fi
+
+    # -----------------------------------------------------------------------
+    # Radio settings (a repeater must match the network it serves)
+    # -----------------------------------------------------------------------
+    echo
+    echo "Select the radio settings (must match your local mesh):"
+    echo "  1) TennMesh (Tennessee)     910.525 MHz, BW 62.5, SF 7, CR 8"
+    echo "  2) USA / Canada (standard)  910.525 MHz, BW 62.5, SF 7, CR 5"
+    echo "  3) Custom"
+    echo
+    read -rp "Radio [1-3, default: 1]: " RADIO_CHOICE
+    case "${RADIO_CHOICE:-1}" in
+        1) LORA_FREQ="910.525"; LORA_BW="62.5"; LORA_SF="7"; LORA_CR="8"; REGION_NAME="TennMesh" ;;
+        2) LORA_FREQ="910.525"; LORA_BW="62.5"; LORA_SF="7"; LORA_CR="5"; REGION_NAME="USA/Canada" ;;
+        3)
+            REGION_NAME="Custom"
+            while true; do
+                read -rp "  Frequency (MHz, e.g. 910.525): " LORA_FREQ
+                [[ "$LORA_FREQ" =~ ^[0-9]{3,4}(\.[0-9]+)?$ ]] && break
+                echo -e "${RED}  Enter a frequency in MHz.${NC}"
+            done
+            while true; do
+                read -rp "  Bandwidth (kHz: 7.8 10.4 15.6 20.8 31.25 41.7 62.5 125 250 500): " LORA_BW
+                [[ "$LORA_BW" =~ ^(7\.8|10\.4|15\.6|20\.8|31\.25|41\.7|62\.5|125|250|500)$ ]] && break
+                echo -e "${RED}  Enter one of the listed bandwidths.${NC}"
+            done
+            while true; do
+                read -rp "  Spreading factor (5-12): " LORA_SF
+                [[ "$LORA_SF" =~ ^([5-9]|1[0-2])$ ]] && break
+                echo -e "${RED}  Enter a number from 5 to 12.${NC}"
+            done
+            while true; do
+                read -rp "  Coding rate (5-8): " LORA_CR
+                [[ "$LORA_CR" =~ ^[5-8]$ ]] && break
+                echo -e "${RED}  Enter a number from 5 to 8.${NC}"
+            done
+            ;;
+        *)
+            echo -e "${RED}Invalid selection.${NC}"
+            exit 1
+            ;;
+    esac
+    echo "  Radio: $REGION_NAME ($LORA_FREQ MHz, BW=${LORA_BW} kHz, SF=${LORA_SF}, CR=${LORA_CR})"
+fi
+
+ENV_NAME="${ENV_PREFIX}_${ENV_SUFFIX}"
 
 # ---------------------------------------------------------------------------
 # WiFi credentials
 # ---------------------------------------------------------------------------
 if [[ "$NEED_WIFI" == "1" ]]; then
     echo
+    [[ "$IS_OBSERVER" == "1" ]] && echo "The observer uploads over WiFi."
     while [[ -z "$WIFI_SSID" ]]; do
         read -rp "Enter WiFi SSID: " WIFI_SSID
         if [[ ${#WIFI_SSID} -gt 32 ]]; then
@@ -175,23 +404,66 @@ if [[ "$NEED_WIFI" == "1" ]]; then
             WIFI_SSID=""
         fi
     done
-    printf "Enter WiFi Password: "
-    while IFS= read -r -n 1 -s char; do
-        if [[ -z "$char" ]]; then
-            break
-        elif [[ "$char" == $'\x7f' || "$char" == $'\b' ]]; then
-            if [[ -n "$WIFI_PWD" ]]; then
-                WIFI_PWD="${WIFI_PWD:0:-1}"
-                printf '\b \b'
-            fi
-        else
-            WIFI_PWD+="$char"
-            printf '*'
-        fi
-    done
-    echo
+    read_secret "Enter WiFi Password: " WIFI_PWD
     if [[ ${#WIFI_PWD} -gt 63 ]]; then
         echo -e "${RED}Error: WiFi password must be 63 characters or fewer.${NC}"
+        exit 1
+    fi
+fi
+
+# ---------------------------------------------------------------------------
+# Observer (MQTT) settings
+# ---------------------------------------------------------------------------
+MQTT_PRESETS=()
+MQTT_IATA=""
+MQTT_TZ=""
+if [[ "$IS_OBSERVER" == "1" ]]; then
+    echo
+    echo "Region code (IATA airport code) the observer reports under:"
+    echo "  1) BNA  Nashville / Middle TN"
+    echo "  2) TYS  Knoxville / East TN"
+    echo "  3) CHA  Chattanooga"
+    echo "  4) MEM  Memphis / West TN"
+    echo "  5) TRI  Tri-Cities"
+    echo "  6) Other"
+    echo
+    read -rp "Region code [1-6, default: 1]: " IATA_CHOICE
+    case "${IATA_CHOICE:-1}" in
+        1) MQTT_IATA="BNA" ;;
+        2) MQTT_IATA="TYS" ;;
+        3) MQTT_IATA="CHA" ;;
+        4) MQTT_IATA="MEM" ;;
+        5) MQTT_IATA="TRI" ;;
+        6)
+            while true; do
+                read -rp "  3-letter airport code: " MQTT_IATA
+                MQTT_IATA="${MQTT_IATA^^}"
+                [[ "$MQTT_IATA" =~ ^[A-Z]{3}$ ]] && break
+                echo -e "${RED}  Enter 3 letters, e.g. BNA.${NC}"
+            done
+            ;;
+        *)
+            echo -e "${RED}Invalid selection.${NC}"
+            exit 1
+            ;;
+    esac
+
+    echo
+    echo "MQTT brokers to upload to (each one fills a slot, in this order):"
+    while [[ ${#MQTT_PRESETS[@]} -eq 0 ]]; do
+        ask_yn "  TennMesh (TheCommsChannel, mqtt.tennmesh.com)?" y && MQTT_PRESETS+=("tennmesh")
+        ask_yn "  NashMesh (Nashville, mqtt.nashme.sh)?" y        && MQTT_PRESETS+=("nashmesh")
+        ask_yn "  LetsMesh analyzer (US, mqtt-us-v1.letsmesh.net)?" n && MQTT_PRESETS+=("analyzer-us")
+        if [[ ${#MQTT_PRESETS[@]} -eq 0 ]]; then
+            echo -e "${RED}  Pick at least one broker.${NC}"
+        fi
+    done
+
+    echo
+    read -rp "Timezone [default: America/Chicago]: " MQTT_TZ
+    MQTT_TZ="${MQTT_TZ:-America/Chicago}"
+    if ! [[ "$MQTT_TZ" =~ ^[A-Za-z_+-]+(/[A-Za-z0-9_+-]+)*$ ]]; then
+        echo -e "${RED}Error: timezone should look like America/Chicago.${NC}"
         exit 1
     fi
 fi
@@ -218,15 +490,29 @@ if [[ "$ENV_SUFFIX" == "companion_radio_ble" ]]; then
 fi
 
 OUTPUT_NAME="meshcore-${ENV_PREFIX,,}-${MODE_TAG}-merged.bin"
+MQTT_PRESETS_STR="${MQTT_PRESETS[*]:-}"
 
 echo
 echo "  Board:      $BOARD_NAME"
-echo "  Connection: $MODE_NAME"
+echo "  Role:       $ROLE_NAME"
+[[ "$ROLE" == "companion" ]] && echo "  Connection: $MODE_NAME"
+if [[ "$ROLE" != "companion" ]]; then
+    echo "  Name:       $NODE_NAME"
+    [[ -n "$NODE_LAT" ]] && echo "  Location:   $NODE_LAT, $NODE_LON"
+    echo "  Radio:      $REGION_NAME ($LORA_FREQ MHz, BW ${LORA_BW}, SF ${LORA_SF}, CR ${LORA_CR})"
+else
+    echo "  Region:     $REGION_NAME"
+fi
 [[ "$NEED_WIFI" == "1" ]] && echo "  SSID:       $WIFI_SSID"
+if [[ "$IS_OBSERVER" == "1" ]]; then
+    echo "  IATA:       $MQTT_IATA"
+    echo "  Brokers:    ${MQTT_PRESETS_STR// /, }"
+    echo "  Timezone:   $MQTT_TZ"
+fi
 if [[ "$ENV_SUFFIX" == "companion_radio_ble" ]]; then
     echo "  BT PIN:     ${BLE_PIN:-random (shown on screen)}"
 fi
-echo "  Region:     $REGION_NAME"
+echo "  Source:     ${FW_REPO%.git} (${FW_BRANCH})"
 echo "  Env:        $ENV_NAME"
 if [ -n "$MESHCORE_COMMIT" ]; then
     echo "  Commit:     $MESHCORE_COMMIT"
@@ -252,6 +538,7 @@ RUN apt-get update -qq && \
     rm -rf /var/lib/apt/lists/*
 RUN pip install --quiet platformio esptool
 COPY build_inner.sh /build_inner.sh
+COPY serial_config.py /serial_config.py
 RUN chmod +x /build_inner.sh
 ENTRYPOINT ["/build_inner.sh"]
 DOCKERFILE_EOF
@@ -262,31 +549,34 @@ cat > "$DOCKER_CTX/build_inner.sh" <<'INNER_EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 
-MESHCORE_REPO="https://github.com/ripplebiz/MeshCore.git"
 BUILD_DIR="/tmp/meshcore_build"
-CREDS_HEADER="/tmp/wifi_creds.h"
+OVERRIDES_HEADER="/tmp/flasher_overrides.h"
 
 if [ -z "${MESHCORE_COMMIT:-}" ]; then
-    echo "Fetching latest MeshCore commit..."
-    MESHCORE_COMMIT=$(git ls-remote "$MESHCORE_REPO" refs/heads/main | cut -f1)
+    echo "Fetching latest commit of ${FW_REPO} (${FW_BRANCH})..."
+    MESHCORE_COMMIT=$(git ls-remote "$FW_REPO" "refs/heads/${FW_BRANCH}" | cut -f1)
+    if [ -z "$MESHCORE_COMMIT" ]; then
+        echo "Error: couldn't find branch ${FW_BRANCH} in ${FW_REPO}."
+        exit 1
+    fi
     echo "  Using latest: $MESHCORE_COMMIT"
 else
     echo "  Using commit: $MESHCORE_COMMIT"
 fi
 
-echo "Cloning MeshCore..."
-git clone "$MESHCORE_REPO" "$BUILD_DIR"
+echo "Cloning firmware source..."
+git clone "$FW_REPO" "$BUILD_DIR"
 cd "$BUILD_DIR"
 git checkout --detach "$MESHCORE_COMMIT"
 
-# Confirm the requested env exists in this MeshCore version.
+# Confirm the requested env exists in this version.
 if ! grep -rqs "^\[env:${ENV_NAME}\]" platformio.ini variants/*/platformio.ini; then
-    echo "Error: PlatformIO env '${ENV_NAME}' not found in this MeshCore version."
+    echo "Error: PlatformIO env '${ENV_NAME}' not found in this firmware version."
     echo "       (Heltec V4 support and the combined WiFi + Bluetooth build need a recent commit.)"
     exit 1
 fi
 
-echo "Setting LoRa region..."
+echo "Setting LoRa radio defaults..."
 # The default radio params live in the root platformio.ini ([arduino_base]).
 python3 - platformio.ini <<'PYEOF'
 import os, sys, re
@@ -318,12 +608,12 @@ if [ -n "${BLE_PIN:-}" ]; then
     grep -qF "/* forced by flasher */" "$MAIN_CPP" || { echo "Error: failed to patch ${MAIN_CPP}"; exit 1; }
 fi
 
-if [ "${NEED_WIFI}" = "1" ]; then
-    echo "Embedding Wi-Fi credentials..."
-    # Credentials go into a C header that is force-included into every
-    # translation unit, so any character in the SSID/password is escaped
-    # correctly instead of passing through PlatformIO's flag parsing.
-    python3 - "$CREDS_HEADER" <<'PYEOF'
+# Build-time overrides go into a C header that is force-included into every
+# translation unit (after all -D flags), so any character in a string value is
+# escaped correctly instead of passing through PlatformIO's flag parsing.
+# Repeater/observer values here are only the defaults for a freshly erased
+# device; the flasher also applies them over USB after flashing.
+python3 - "$OVERRIDES_HEADER" <<'PYEOF'
 import os, sys
 def c_str(s):
     out = []
@@ -336,24 +626,41 @@ def c_str(s):
         else:
             out.append("\\%03o" % b)
     return '"' + "".join(out) + '"'
+env = os.environ
+defs = {}
+if env.get("EMBED_WIFI") == "1":
+    defs["WIFI_SSID"] = c_str(env["WIFI_SSID"])
+    defs["WIFI_PWD"] = c_str(env["WIFI_PWD"])
+if env.get("ROLE") != "companion":
+    defs["ADVERT_NAME"] = c_str(env["NODE_NAME"])
+    defs["ADMIN_PASSWORD"] = c_str(env["ADMIN_PWD"])
+    if env.get("NODE_LAT"):
+        defs["ADVERT_LAT"] = env["NODE_LAT"]
+        defs["ADVERT_LON"] = env["NODE_LON"]
+if env.get("IS_OBSERVER") == "1":
+    presets = env["MQTT_PRESETS"].split()
+    for i in range(6):
+        defs[f"MQTT_DEFAULT_SLOT{i+1}_PRESET"] = c_str(presets[i] if i < len(presets) else "none")
+    defs["MQTT_DEFAULT_IATA"] = c_str(env["MQTT_IATA"])
+    defs["MQTT_DEFAULT_TIMEZONE"] = c_str(env["MQTT_TZ"])
 with open(sys.argv[1], "w") as f:
     f.write("#pragma once\n")
-    f.write("#undef WIFI_SSID\n#undef WIFI_PWD\n")
-    f.write(f"#define WIFI_SSID {c_str(os.environ['WIFI_SSID'])}\n")
-    f.write(f"#define WIFI_PWD {c_str(os.environ['WIFI_PWD'])}\n")
+    for k, v in defs.items():
+        f.write(f"#undef {k}\n#define {k} {v}\n")
 PYEOF
-    unset WIFI_PWD WIFI_SSID
+unset WIFI_PWD WIFI_SSID ADMIN_PWD
+if [ "${EMBED_WIFI}" = "1" ]; then
     # Drop the placeholder -D WIFI_SSID / -D WIFI_PWD flags so they don't clash.
     sed -i -E "/^\s*-D WIFI_(SSID|PWD)=/d" variants/heltec_v*/platformio.ini
-    export PLATFORMIO_BUILD_FLAGS="-include ${CREDS_HEADER}"
 fi
+export PLATFORMIO_BUILD_FLAGS="-include ${OVERRIDES_HEADER}"
 
 echo "Building firmware for ${ENV_NAME} (this may take a while on first run)..."
 export MERGED_BIN_PATH="/output/${OUTPUT_NAME}"
 pio run -e "$ENV_NAME"
 pio run -e "$ENV_NAME" -t mergebin
 
-rm -f "$CREDS_HEADER"
+rm -f "$OVERRIDES_HEADER"
 
 if [ ! -f "$MERGED_BIN_PATH" ]; then
     echo "Build finished but ${MERGED_BIN_PATH} was not produced."
@@ -362,6 +669,88 @@ fi
 chown "${HOST_UID}:${HOST_GID}" "$MERGED_BIN_PATH" 2>/dev/null || true
 echo "Merged firmware written to ${MERGED_BIN_PATH}"
 INNER_EOF
+
+# Applies repeater/observer settings over the USB serial CLI after flashing,
+# so they take effect even when the device keeps its existing config.
+cat > "$DOCKER_CTX/serial_config.py" <<'SERIAL_EOF'
+import os, sys, time
+import serial
+
+port = sys.argv[1]
+cmds = [c for c in os.environ.get("CONFIG_CMDS", "").split("\n") if c]
+SECRET_PREFIXES = ("password ", "set wifi.pwd ")
+
+def masked(cmd):
+    for p in SECRET_PREFIXES:
+        if cmd.startswith(p):
+            return p + "********", cmd[len(p):]
+    return cmd, None
+
+def open_port(deadline):
+    while time.time() < deadline:
+        try:
+            s = serial.Serial()
+            s.port = port
+            s.baudrate = 115200
+            s.timeout = 0.2
+            s.dtr = False   # keep EN/IO0 released so opening doesn't reset the board
+            s.rts = False
+            s.open()
+            return s
+        except (serial.SerialException, OSError):
+            time.sleep(1)
+    return None
+
+def run(s, cmd, wait):
+    s.reset_input_buffer()
+    s.write((cmd + "\r").encode())
+    end = time.time() + wait
+    buf = b""
+    while time.time() < end:
+        buf += s.read(512)
+        i = buf.find(b"  -> ")
+        if i >= 0 and b"\n" in buf[i:]:
+            break
+    for line in buf.decode("utf-8", errors="replace").splitlines():
+        if line.startswith("  -> "):
+            return line[5:].strip()
+    return None
+
+deadline = time.time() + 90
+s = open_port(deadline)
+if s is None:
+    sys.exit(f"Couldn't open {port}.")
+
+print("  Waiting for the device to boot...", flush=True)
+ready = False
+while time.time() < deadline:
+    if run(s, "ver", 2):
+        ready = True
+        break
+if not ready:
+    sys.exit("  The device didn't answer on the serial console.")
+
+failed = 0
+for cmd in cmds:
+    label, secret = masked(cmd)
+    if cmd == "reboot":
+        s.write(b"reboot\r")
+        print(f"  {label}")
+        break
+    reply = run(s, cmd, 5)
+    if reply is None:
+        failed += 1
+        print(f"  {label}  ->  (no reply)")
+        continue
+    if secret:
+        reply = reply.replace(secret, "********")
+    bad = reply.lower().startswith(("err", "unknown")) or "error" in reply.lower()
+    if bad:
+        failed += 1
+    print(f"  {label}  ->  {reply}")
+s.close()
+sys.exit(1 if failed else 0)
+SERIAL_EOF
 
 # ---------------------------------------------------------------------------
 # Build image
@@ -377,23 +766,34 @@ docker build -t "$IMAGE_TAG" "$DOCKER_CTX"
 # ---------------------------------------------------------------------------
 echo
 echo -e "${YELLOW}Building firmware inside container...${NC}"
-export WIFI_SSID WIFI_PWD
+export WIFI_SSID WIFI_PWD ADMIN_PWD
 docker run --rm \
     -e WIFI_SSID \
     -e WIFI_PWD \
-    -e NEED_WIFI="$NEED_WIFI" \
+    -e ADMIN_PWD \
+    -e EMBED_WIFI="$EMBED_WIFI" \
+    -e ROLE="$ROLE" \
+    -e IS_OBSERVER="$IS_OBSERVER" \
+    -e NODE_NAME="${NODE_NAME:-}" \
+    -e NODE_LAT="${NODE_LAT:-}" \
+    -e NODE_LON="${NODE_LON:-}" \
+    -e MQTT_PRESETS="$MQTT_PRESETS_STR" \
+    -e MQTT_IATA="$MQTT_IATA" \
+    -e MQTT_TZ="$MQTT_TZ" \
     -e BLE_PIN="$BLE_PIN" \
     -e ENV_NAME="$ENV_NAME" \
     -e OUTPUT_NAME="$OUTPUT_NAME" \
     -e LORA_FREQ="$LORA_FREQ" \
     -e LORA_BW="$LORA_BW" \
     -e LORA_SF="$LORA_SF" \
+    -e FW_REPO="$FW_REPO" \
+    -e FW_BRANCH="$FW_BRANCH" \
     -e MESHCORE_COMMIT="$MESHCORE_COMMIT" \
     -e HOST_UID="$(id -u)" \
     -e HOST_GID="$(id -g)" \
     -v "${ORIGINAL_PWD}:/output" \
     "$IMAGE_TAG"
-unset WIFI_SSID WIFI_PWD
+export -n WIFI_SSID WIFI_PWD ADMIN_PWD
 
 if [ ! -f "${ORIGINAL_PWD}/${OUTPUT_NAME}" ]; then
     echo -e "${RED}Error: ${OUTPUT_NAME} was not produced.${NC}"
@@ -412,29 +812,61 @@ read -rp "Flash firmware to device now? (y/N): " FLASH_CONFIRM
 if [[ ! "$FLASH_CONFIRM" =~ ^[Yy]$ ]]; then
     echo
     echo -e "${GREEN}Firmware saved to:${NC} ${ORIGINAL_PWD}/${OUTPUT_NAME}"
+    if [[ "$ROLE" != "companion" ]]; then
+        echo "  The name, admin password and radio settings are only defaults for a freshly"
+        echo "  erased device; WiFi, repeat on/off and coding rate must be set from the CLI."
+    fi
     echo
     echo -e "${GREEN}Done.${NC}"
     exit 0
 fi
 
+# usb_id PORT: print the vendor:product ID of the USB device behind a serial
+# port (Linux sysfs), or nothing if it can't be determined.
+usb_id() {
+    local d
+    d=$(readlink -f "/sys/class/tty/$(basename "$1")/device" 2>/dev/null) || return 0
+    while [[ -n "$d" && "$d" != "/" ]]; do
+        if [[ -f "$d/idVendor" && -f "$d/idProduct" ]]; then
+            echo "$(<"$d/idVendor"):$(<"$d/idProduct")"
+            return 0
+        fi
+        d=$(dirname "$d")
+    done
+}
+
 echo
 echo -e "${YELLOW}Detecting serial ports...${NC}"
 PORTS=()
+PORT_TAGS=()
+HELTEC_PORTS=()
 for p in /dev/ttyUSB* /dev/ttyACM* /dev/tty.usbserial* /dev/tty.usbmodem*; do
-    [ -e "$p" ] && PORTS+=("$p")
+    [ -e "$p" ] || continue
+    PORTS+=("$p")
+    id=$(usb_id "$p")
+    tag="${id:+  [USB $id]}"
+    if [[ -n "$id" && " $BOARD_USB_IDS " == *" $id "* ]]; then
+        tag="  <- looks like a ${BOARD_NAME}"
+        HELTEC_PORTS+=("$p")
+    fi
+    PORT_TAGS+=("$tag")
 done
 
 if [ ${#PORTS[@]} -eq 0 ]; then
     echo -e "${RED}No serial ports detected. Is the device plugged in?${NC}"
     echo "  Firmware is still available at: ${ORIGINAL_PWD}/${OUTPUT_NAME}"
     exit 1
+elif [ ${#HELTEC_PORTS[@]} -eq 1 ]; then
+    FLASH_PORT="${HELTEC_PORTS[0]}"
+    echo "  Found ${BOARD_NAME} on: $FLASH_PORT"
 elif [ ${#PORTS[@]} -eq 1 ]; then
     FLASH_PORT="${PORTS[0]}"
     echo "  Auto-selected port: $FLASH_PORT"
 else
+    [ ${#HELTEC_PORTS[@]} -gt 1 ] && echo "  More than one port looks like a ${BOARD_NAME}."
     echo "  Available ports:"
     for i in "${!PORTS[@]}"; do
-        echo "    $((i+1))) ${PORTS[$i]}"
+        echo "    $((i+1))) ${PORTS[$i]}${PORT_TAGS[$i]}"
     done
     read -rp "  Select port number [1-${#PORTS[@]}]: " PORT_NUM
     if ! [[ "$PORT_NUM" =~ ^[0-9]+$ ]] || [ "$PORT_NUM" -lt 1 ] || [ "$PORT_NUM" -gt "${#PORTS[@]}" ]; then
@@ -506,6 +938,57 @@ esptool_docker --chip esp32s3 --port "$FLASH_PORT" --baud 921600 \
 
 echo
 echo -e "${GREEN}Flash complete!${NC}"
+
+# ---------------------------------------------------------------------------
+# Repeater / observer: apply settings over the serial CLI
+# ---------------------------------------------------------------------------
+# Compiled-in values only seed a freshly erased device, so the settings are
+# also sent over USB; that way they apply even if the old config was kept.
+if [[ "$ROLE" != "companion" ]]; then
+    CONFIG_CMDS="set name ${NODE_NAME}"$'\n'"password ${ADMIN_PWD}"
+    if [[ -n "$NODE_LAT" ]]; then
+        CONFIG_CMDS+=$'\n'"set lat ${NODE_LAT}"$'\n'"set lon ${NODE_LON}"
+    fi
+    CONFIG_CMDS+=$'\n'"set radio ${LORA_FREQ},${LORA_BW},${LORA_SF},${LORA_CR}"
+    if [[ "$ROLE" == "observer" ]]; then
+        CONFIG_CMDS+=$'\n'"set repeat off"
+    else
+        CONFIG_CMDS+=$'\n'"set repeat on"
+    fi
+    if [[ "$IS_OBSERVER" == "1" ]]; then
+        CONFIG_CMDS+=$'\n'"set wifi.ssid ${WIFI_SSID}"$'\n'"set wifi.pwd ${WIFI_PWD}"
+        CONFIG_CMDS+=$'\n'"set mqtt.iata ${MQTT_IATA}"
+        # Clear every slot first: a preset can't be assigned while another slot holds it.
+        for i in 1 2 3 4 5 6; do
+            CONFIG_CMDS+=$'\n'"set mqtt${i}.preset none"
+        done
+        for i in "${!MQTT_PRESETS[@]}"; do
+            CONFIG_CMDS+=$'\n'"set mqtt$((i+1)).preset ${MQTT_PRESETS[$i]}"
+        done
+        CONFIG_CMDS+=$'\n'"set timezone ${MQTT_TZ}"$'\n'"set bridge.enabled on"
+    fi
+    CONFIG_CMDS+=$'\n'"reboot"
+
+    echo
+    echo -e "${YELLOW}Applying settings over USB...${NC}"
+    export CONFIG_CMDS
+    if docker run --rm \
+        --entrypoint python3 \
+        --device "${FLASH_PORT}:${FLASH_PORT}" \
+        -e CONFIG_CMDS \
+        "$IMAGE_TAG" \
+        /serial_config.py "$FLASH_PORT"; then
+        echo -e "${GREEN}  Settings applied; the device is rebooting.${NC}"
+    else
+        echo -e "${RED}  Some settings may not have been applied (see above).${NC}"
+        echo "  Connect a serial terminal at 115200 baud (or use the web config tool)"
+        echo "  and run the failed commands by hand, then 'reboot'."
+    fi
+    export -n CONFIG_CMDS
+    unset CONFIG_CMDS
+fi
+
+echo
 if [[ "$ENV_SUFFIX" == "companion_radio_ble" ]]; then
     if [[ -n "$BLE_PIN" ]]; then
         echo "  Bluetooth: pair using PIN ${BLE_PIN}."
@@ -513,8 +996,15 @@ if [[ "$ENV_SUFFIX" == "companion_radio_ble" ]]; then
         echo "  Bluetooth: pair using the PIN shown on the device's screen."
     fi
 fi
-if [[ "$NEED_WIFI" == "1" ]]; then
+if [[ "$ROLE" == "companion" && "$NEED_WIFI" == "1" ]]; then
     echo "  WiFi:      once it joins your network, connect over TCP to the device's IP, port 5000."
+fi
+if [[ "$ROLE" != "companion" ]]; then
+    echo "  Manage it remotely from the MeshCore app: find \"${NODE_NAME}\" and log in with your admin password."
+fi
+if [[ "$IS_OBSERVER" == "1" ]]; then
+    echo "  Observer:  once on WiFi it uploads to ${MQTT_PRESETS_STR// /, } as region ${MQTT_IATA}."
+    echo "             Check with 'get wifi.status' and 'get mqtt.status' on the serial console."
 fi
 echo
 echo -e "${GREEN}Done.${NC}"
