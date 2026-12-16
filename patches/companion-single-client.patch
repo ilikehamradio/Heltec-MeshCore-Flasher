@@ -1,0 +1,385 @@
+diff --git a/src/helpers/BaseSerialInterface.h b/src/helpers/BaseSerialInterface.h
+index 23933fc..b581a24 100644
+--- a/src/helpers/BaseSerialInterface.h
++++ b/src/helpers/BaseSerialInterface.h
+@@ -16,6 +16,10 @@ public:
+   virtual bool isConnected() const = 0;
+   virtual void loop() {};
+ 
++  // While locked, refuse new connections and drop any current one,
++  // because another interface holds the session. Default: not supported.
++  virtual void setLocked(bool locked) { }
++
+   virtual bool isWriteBusy() const = 0;
+   virtual size_t writeFrame(const uint8_t src[], size_t len) = 0;
+   virtual size_t checkRecvFrame(uint8_t dest[]) = 0;
+diff --git a/src/helpers/MultiSerialInterface.h b/src/helpers/MultiSerialInterface.h
+index f7742b2..57ecef2 100644
+--- a/src/helpers/MultiSerialInterface.h
++++ b/src/helpers/MultiSerialInterface.h
+@@ -22,11 +22,58 @@ private:
+   struct RegisteredInterface {
+     InterfaceType type = InterfaceType::NONE;
+     BaseSerialInterface* instance = nullptr;
++    bool locked = false;
+   };
+ 
+   bool _enabled = false;
+   RegisteredInterface _interfaces[MAX_INTERFACES] = {};
+ 
++  // Single session across the wireless interfaces: the first Bluetooth or WiFi
++  // client to connect holds the session until it disconnects; the others refuse
++  // connections meanwhile. Wired interfaces (USB, hardware serial) always work.
++  int _owner = -1;
++
++  static bool isExclusive(InterfaceType type) {
++    return type == InterfaceType::Bluetooth || type == InterfaceType::WiFi;
++  }
++
++  // may this interface's traffic pass right now?
++  bool isActive(int i) const {
++    return !isExclusive(_interfaces[i].type) || i == _owner;
++  }
++
++  void updateSession() {
++    // release the session once its holder disconnects
++    if (_owner >= 0) {
++      BaseSerialInterface* o = _interfaces[_owner].instance;
++      if (o == nullptr || !o->isEnabled() || !o->isConnected()) {
++        _owner = -1;
++      }
++    }
++
++    // nobody holds it: the first connected wireless interface takes it
++    if (_owner < 0) {
++      for (int i = 0; i < MAX_INTERFACES; i++) {
++        BaseSerialInterface* inst = _interfaces[i].instance;
++        if (inst && isExclusive(_interfaces[i].type) && inst->isEnabled() && inst->isConnected()) {
++          _owner = i;
++          break;
++        }
++      }
++    }
++
++    // lock every other wireless interface while the session is held
++    for (int i = 0; i < MAX_INTERFACES; i++) {
++      RegisteredInterface& r = _interfaces[i];
++      if (r.instance == nullptr || !isExclusive(r.type)) continue;
++      bool lock = _owner >= 0 && i != _owner;
++      if (lock != r.locked) {
++        r.locked = lock;
++        r.instance->setLocked(lock);
++      }
++    }
++  }
++
+ public:
+   bool addInterface(InterfaceType type, BaseSerialInterface* iface) {
+     // make sure an interface was provided
+@@ -56,7 +103,14 @@ public:
+     // find and remove interface
+     for(int i = 0; i < MAX_INTERFACES; i++){
+       if(_interfaces[i].instance == iface){
++        if(_interfaces[i].locked){
++          iface->setLocked(false);
++        }
+         _interfaces[i] = {};
++        if(_owner == i){
++          _owner = -1;
++        }
++        updateSession();
+         return true;
+       }
+     }
+@@ -138,6 +192,7 @@ public:
+         iface.instance->loop();
+       }
+     }
++    updateSession();
+   }
+ 
+   bool isWriteBusy() const override {
+@@ -146,9 +201,10 @@ public:
+       return false;
+     }
+ 
+-    // check if any interface is busy
+-    for(auto iface : _interfaces){
+-      if(iface.instance && iface.instance->isEnabled() && iface.instance->isWriteBusy()){
++    // check if any interface that carries traffic is busy
++    for(int i = 0; i < MAX_INTERFACES; i++){
++      BaseSerialInterface* inst = _interfaces[i].instance;
++      if(inst && isActive(i) && inst->isEnabled() && inst->isWriteBusy()){
+         return true;
+       }
+     }
+@@ -163,11 +219,12 @@ public:
+       return 0;
+     }
+ 
+-    // write frame to all enabled interfaces
++    // write frame to the session holder and the wired interfaces
+     bool allSuccessful = true;
+-    for(auto iface : _interfaces){
+-      if(iface.instance && iface.instance->isEnabled()){
+-        if(iface.instance->writeFrame(src, len) != len){
++    for(int i = 0; i < MAX_INTERFACES; i++){
++      BaseSerialInterface* inst = _interfaces[i].instance;
++      if(inst && isActive(i) && inst->isEnabled()){
++        if(inst->writeFrame(src, len) != len){
+           allSuccessful = false;
+         }
+       }
+@@ -183,12 +240,15 @@ public:
+       return 0;
+     }
+ 
+-    // try to read a frame from any enabled interface
+-    for(auto iface : _interfaces){
+-      if(iface.instance && iface.instance->isEnabled()){
+-        size_t frameSize = iface.instance->checkRecvFrame(dest);
+-        if(frameSize > 0){
+-          return frameSize; 
++    // poll every enabled interface (this also runs their connect/accept
++    // handling), but only take frames from ones that carry traffic
++    for(int i = 0; i < MAX_INTERFACES; i++){
++      BaseSerialInterface* inst = _interfaces[i].instance;
++      if(inst && inst->isEnabled()){
++        size_t frameSize = inst->checkRecvFrame(dest);
++        updateSession();   // a client may have just connected or left
++        if(frameSize > 0 && isActive(i)){
++          return frameSize;
+         }
+       }
+     }
+diff --git a/src/helpers/esp32/SerialBLEInterface.cpp b/src/helpers/esp32/SerialBLEInterface.cpp
+index 6371cf3..f964744 100644
+--- a/src/helpers/esp32/SerialBLEInterface.cpp
++++ b/src/helpers/esp32/SerialBLEInterface.cpp
+@@ -75,7 +75,10 @@ bool SerialBLEInterface::onSecurityRequest() {
+ }
+ 
+ void SerialBLEInterface::onAuthenticationComplete(esp_ble_auth_cmpl_t cmpl) {
+-  if (cmpl.success) {
++  if (cmpl.success && _locked) {
++    BLE_DEBUG_PRINTLN(" - SecurityCallback - refused: another interface is in use");
++    pServer->disconnect(pServer->getConnId());
++  } else if (cmpl.success) {
+     BLE_DEBUG_PRINTLN(" - SecurityCallback - Authentication Success");
+     deviceConnected = true;
+   } else {
+@@ -95,6 +98,10 @@ void SerialBLEInterface::onConnect(BLEServer* pServer) {
+ void SerialBLEInterface::onConnect(BLEServer* pServer, esp_ble_gatts_cb_param_t *param) {
+   BLE_DEBUG_PRINTLN("onConnect(), conn_id=%d, mtu=%d", param->connect.conn_id, pServer->getPeerMTU(param->connect.conn_id));
+   last_conn_id = param->connect.conn_id;
++  if (_locked) {   // got in before advertising stopped
++    BLE_DEBUG_PRINTLN("onConnect(), refused: another interface is in use");
++    pServer->disconnect(param->connect.conn_id);
++  }
+ }
+ 
+ void SerialBLEInterface::onMtuChanged(BLEServer* pServer, esp_ble_gatts_cb_param_t* param) {
+@@ -149,10 +156,30 @@ void SerialBLEInterface::enable() {
+   //pServer->getAdvertising()->setMinInterval(500);
+   //pServer->getAdvertising()->setMaxInterval(1000);
+ 
+-  pServer->getAdvertising()->start();
++  if (!_locked) {   // stay hidden while another interface holds the session
++    pServer->getAdvertising()->start();
++  }
+   adv_restart_time = 0;
+ }
+ 
++void SerialBLEInterface::setLocked(bool locked) {
++  if (locked == _locked) return;
++  _locked = locked;
++  if (!_isEnabled) return;
++
++  if (locked) {
++    BLE_DEBUG_PRINTLN("SerialBLEInterface -> locked, stopping advertising");
++    pServer->getAdvertising()->stop();
++    adv_restart_time = 0;
++    if (pServer->getConnectedCount() > 0) {
++      pServer->disconnect(last_conn_id);
++    }
++  } else if (pServer->getConnectedCount() == 0) {
++    BLE_DEBUG_PRINTLN("SerialBLEInterface -> unlocked, re-starting advertising");
++    pServer->getAdvertising()->start();
++  }
++}
++
+ void SerialBLEInterface::disable() {
+   _isEnabled = false;
+ 
+@@ -237,7 +264,7 @@ size_t SerialBLEInterface::checkRecvFrame(uint8_t dest[]) {
+   }
+ 
+   if (adv_restart_time && millis() >= adv_restart_time) {
+-    if (pServer->getConnectedCount() == 0) {
++    if (pServer->getConnectedCount() == 0 && !_locked) {
+       BLE_DEBUG_PRINTLN("SerialBLEInterface -> re-starting advertising");
+       pServer->getAdvertising()->start();  // re-Start advertising
+     }
+diff --git a/src/helpers/esp32/SerialBLEInterface.h b/src/helpers/esp32/SerialBLEInterface.h
+index 9fb6adb..cc987ea 100644
+--- a/src/helpers/esp32/SerialBLEInterface.h
++++ b/src/helpers/esp32/SerialBLEInterface.h
+@@ -15,6 +15,7 @@ class SerialBLEInterface : public BaseSerialInterface, BLESecurityCallbacks, BLE
+   bool deviceConnected;
+   bool oldDeviceConnected;
+   bool _isEnabled;
++  volatile bool _locked;   // read from the BLE task's callbacks
+   uint16_t last_conn_id;
+   uint32_t _pin_code;
+   unsigned long _last_write;
+@@ -59,6 +60,7 @@ public:
+     oldDeviceConnected = false;
+     adv_restart_time = 0;
+     _isEnabled = false;
++    _locked = false;
+     _last_write = 0;
+     last_conn_id = 0;
+     recv_queue = xQueueCreateStatic(
+@@ -81,6 +83,7 @@ public:
+   bool isEnabled() const override { return _isEnabled; }
+ 
+   bool isConnected() const override;
++  void setLocked(bool locked) override;
+ 
+   bool isWriteBusy() const override;
+   size_t writeFrame(const uint8_t src[], size_t len) override;
+diff --git a/src/helpers/wifi/SerialWifiInterface.cpp b/src/helpers/wifi/SerialWifiInterface.cpp
+index 462e3ec..b06a138 100644
+--- a/src/helpers/wifi/SerialWifiInterface.cpp
++++ b/src/helpers/wifi/SerialWifiInterface.cpp
+@@ -1,6 +1,34 @@
+ #include "SerialWifiInterface.h"
+ #include <WiFi.h>
+ 
++#if defined(ESP32)
++  #include <lwip/sockets.h>
++#endif
++
++#ifndef WIFI_KEEPALIVE_IDLE
++  #define WIFI_KEEPALIVE_IDLE    5   // secs of silence before probing the client
++#endif
++#ifndef WIFI_KEEPALIVE_INTVL
++  #define WIFI_KEEPALIVE_INTVL   2   // secs between probes
++#endif
++#ifndef WIFI_KEEPALIVE_COUNT
++  #define WIFI_KEEPALIVE_COUNT   3   // unanswered probes before the link is dropped
++#endif
++
++// Detect a client that vanished without closing (left WiFi range, phone
++// powered off), so it can't hold the session forever.
++static void enableKeepAlive(WiFiClient& c) {
++#if defined(ESP32) && defined(TCP_KEEPIDLE)
++  int fd = c.fd();
++  if (fd < 0) return;
++  int on = 1, idle = WIFI_KEEPALIVE_IDLE, intvl = WIFI_KEEPALIVE_INTVL, cnt = WIFI_KEEPALIVE_COUNT;
++  setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof(on));
++  setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
++  setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
++  setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
++#endif
++}
++
+ void SerialWifiInterface::begin(int port) {
+   // wifi setup is handled outside of this class, only starts the server
+   server.begin(port);
+@@ -53,20 +81,40 @@ void SerialWifiInterface::resetReceivedFrameHeader() {
+ }
+ 
+ size_t SerialWifiInterface::checkRecvFrame(uint8_t dest[]) {
++  // our own WiFi link is down (router off, out of range): any TCP client is
++  // gone with it, so release the session now instead of waiting on keepalive
++  if (WiFi.status() != WL_CONNECTED) {
++    if (deviceConnected || client.connected()) {
++      WIFI_DEBUG_PRINTLN("WiFi link down, dropping client");
++      client.stop();
++      deviceConnected = false;
++      clearBuffers();
++      resetReceivedFrameHeader();
++    }
++    return 0;
++  }
++
+   // check if new client connected
+   auto newClient = server.available();
+   if (newClient) {
+ 
+-    // disconnect existing client
+-    deviceConnected = false;
+-    client.stop();
++    if (_locked || client.connected()) {
++      // one client at a time: the current one keeps the link, and nobody
++      // gets in while another interface holds the session
++      WIFI_DEBUG_PRINTLN("Refusing connection: %s", _locked ? "another interface is in use" : "a client is already connected");
++      newClient.stop();
++    } else {
++      // drop any stale client and take the new one
++      deviceConnected = false;
++      client.stop();
++      client = newClient;
++      enableKeepAlive(client);
+ 
+-    // switch active connection to new client
+-    client = newClient;
++      // start clean: nothing left over from a previous client
++      clearBuffers();
++      resetReceivedFrameHeader();
++    }
+ 
+-    // forget received frame header
+-    resetReceivedFrameHeader();
+-    
+   }
+ 
+   if (client.connected()) {
+@@ -167,6 +215,17 @@ size_t SerialWifiInterface::checkRecvFrame(uint8_t dest[]) {
+   return 0;
+ }
+ 
++void SerialWifiInterface::setLocked(bool locked) {
++  _locked = locked;
++  if (locked && client.connected()) {   // lost a race with another interface
++    WIFI_DEBUG_PRINTLN("Dropping client: another interface is in use");
++    client.stop();
++    deviceConnected = false;
++    clearBuffers();
++    resetReceivedFrameHeader();
++  }
++}
++
+ bool SerialWifiInterface::isConnected() const {
+   return deviceConnected;  //pServer != NULL && pServer->getConnectedCount() > 0;
+ }
+\ No newline at end of file
+diff --git a/src/helpers/wifi/SerialWifiInterface.h b/src/helpers/wifi/SerialWifiInterface.h
+index 1929149..9f5666a 100644
+--- a/src/helpers/wifi/SerialWifiInterface.h
++++ b/src/helpers/wifi/SerialWifiInterface.h
+@@ -6,6 +6,7 @@
+ class SerialWifiInterface : public BaseSerialInterface {
+   bool deviceConnected;
+   bool _isEnabled;
++  bool _locked;
+   unsigned long _last_write;
+   unsigned long adv_restart_time;
+ 
+@@ -38,6 +39,7 @@ public:
+   SerialWifiInterface() : server(WiFiServer()), client(WiFiClient()) {
+     deviceConnected = false;
+     _isEnabled = false;
++    _locked = false;
+     _last_write = 0;
+     send_queue_len = recv_queue_len = 0;
+     received_frame_header.type = 0;
+@@ -52,6 +54,7 @@ public:
+   bool isEnabled() const override { return _isEnabled; }
+ 
+   bool isConnected() const override;
++  void setLocked(bool locked) override;
+   bool isWriteBusy() const override;
+ 
+   size_t writeFrame(const uint8_t src[], size_t len) override;

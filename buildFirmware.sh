@@ -14,6 +14,7 @@ NC='\033[0m'
 IMAGE_TAG="meshcore-pio-builder:$$"
 DOCKER_CTX="/tmp/meshcore_docker_$$"
 ORIGINAL_PWD="$PWD"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MESHCORE_COMMIT=""
 
 # Firmware sources. Companion and plain repeater builds use upstream MeshCore;
@@ -531,7 +532,20 @@ fi
 # ---------------------------------------------------------------------------
 # Write Docker build context
 # ---------------------------------------------------------------------------
-mkdir -p "$DOCKER_CTX"
+mkdir -p "$DOCKER_CTX/patches"
+
+# Firmware patches shipped with the flasher (patches/<role>-*.patch).
+if [[ "$ROLE" == "companion" ]]; then
+    shopt -s nullglob
+    COMPANION_PATCHES=("$SCRIPT_DIR"/patches/companion-*.patch)
+    shopt -u nullglob
+    if [[ ${#COMPANION_PATCHES[@]} -eq 0 ]]; then
+        echo -e "${RED}Error: no companion patches found in ${SCRIPT_DIR}/patches.${NC}"
+        echo "  Run the script from a full checkout of the flasher repo."
+        exit 1
+    fi
+    cp "${COMPANION_PATCHES[@]}" "$DOCKER_CTX/patches/"
+fi
 
 cat > "$DOCKER_CTX/Dockerfile" <<'DOCKERFILE_EOF'
 FROM python:3.12-slim
@@ -541,6 +555,7 @@ RUN apt-get update -qq && \
 RUN pip install --quiet platformio esptool
 COPY build_inner.sh /build_inner.sh
 COPY serial_config.py /serial_config.py
+COPY patches /patches
 RUN chmod +x /build_inner.sh
 ENTRYPOINT ["/build_inner.sh"]
 DOCKERFILE_EOF
@@ -570,6 +585,20 @@ echo "Cloning firmware source..."
 git clone "$FW_REPO" "$BUILD_DIR"
 cd "$BUILD_DIR"
 git checkout --detach "$MESHCORE_COMMIT"
+
+# Apply the flasher's firmware patches for this role; a patch that no longer
+# applies stops the build rather than silently producing unpatched firmware.
+shopt -s nullglob
+for patch in /patches/*.patch; do
+    echo "Applying $(basename "$patch")..."
+    if ! git apply --check "$patch"; then
+        echo "Error: $(basename "$patch") doesn't apply to this firmware version (${MESHCORE_COMMIT})."
+        echo "       Use --commit with a version it supports, or update the patch."
+        exit 1
+    fi
+    git apply "$patch"
+done
+shopt -u nullglob
 
 # Confirm the requested env exists in this version.
 if ! grep -rqs "^\[env:${ENV_NAME}\]" platformio.ini variants/*/platformio.ini; then

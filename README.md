@@ -142,6 +142,7 @@ The finished file is written to the directory you ran the script from. Its name 
 4. Runs a container that:
    - Clones MeshCore, or the observer fork for observer builds (latest or pinned commit)
    - Sets the default LoRa frequency, bandwidth and spreading factor
+   - For companion builds, applies the patches in `patches/` (currently `companion-single-client.patch`: only one Bluetooth or WiFi client at a time, the first one wins, and USB always works). If a patch no longer applies to the chosen MeshCore commit, the build stops
    - If you chose a custom Bluetooth PIN, sets `BLE_PIN_CODE` and patches the companion firmware so that PIN overrides any PIN saved on the device
    - Writes your WiFi credentials (companion) or the repeater/observer defaults to a temporary C header that's force-included into the build, so any characters in the values are escaped correctly
    - Compiles the matching upstream PlatformIO env, e.g. `heltec_v4_companion_radio_ble`
