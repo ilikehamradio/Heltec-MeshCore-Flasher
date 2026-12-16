@@ -396,7 +396,9 @@ ENV_NAME="${ENV_PREFIX}_${ENV_SUFFIX}"
 # ---------------------------------------------------------------------------
 if [[ "$NEED_WIFI" == "1" ]]; then
     echo
-    [[ "$IS_OBSERVER" == "1" ]] && echo "The observer uploads over WiFi."
+    [[ "$IS_OBSERVER" == "1" ]] && echo "The observer uploads over WiFi, so it needs a working network."
+    echo -e "${YELLOW}  The Heltec only supports 2.4 GHz WiFi. A 5 GHz-only network won't work;${NC}"
+    echo -e "${YELLOW}  on a dual-band router, use the 2.4 GHz name if it has a separate one.${NC}"
     while [[ -z "$WIFI_SSID" ]]; do
         read -rp "Enter WiFi SSID: " WIFI_SSID
         if [[ ${#WIFI_SSID} -gt 32 ]]; then
@@ -731,11 +733,13 @@ if not ready:
     sys.exit("  The device didn't answer on the serial console.")
 
 failed = 0
+rebooted = False
 for cmd in cmds:
     label, secret = masked(cmd)
     if cmd == "reboot":
         s.write(b"reboot\r")
         print(f"  {label}")
+        rebooted = True
         break
     reply = run(s, cmd, 5)
     if reply is None:
@@ -749,7 +753,59 @@ for cmd in cmds:
         failed += 1
     print(f"  {label}  ->  {reply}")
 s.close()
-sys.exit(1 if failed else 0)
+if failed:
+    sys.exit(1)
+if not (rebooted and os.environ.get("CHECK_STATUS") == "1"):
+    sys.exit(0)
+
+# Observer: after the reboot, confirm it joins WiFi and reaches the brokers.
+import re
+print("", flush=True)
+print("  Checking WiFi and MQTT after reboot (up to ~2 minutes)...", flush=True)
+time.sleep(5)
+deadline = time.time() + 120
+s = open_port(deadline)
+if s is None:
+    sys.exit(f"  Couldn't reopen {port} after reboot.")
+while time.time() < deadline and not run(s, "ver", 2):
+    pass
+
+wifi = None
+last_wifi = None
+while time.time() < deadline:
+    r = run(s, "get wifi.status", 3)
+    if r:
+        last_wifi = r
+        if "IP:" in r:
+            wifi = r
+            break
+    time.sleep(3)
+if wifi is None:
+    print(f"  WiFi: NOT connected. Last status: {last_wifi or '(no reply)'}")
+    print("    Check that the network is 2.4 GHz, the password is right, and the node is in range.")
+    print("    Fix it with 'set wifi.ssid <name>' / 'set wifi.pwd <password>' then 'reboot'.")
+    s.close()
+    sys.exit(3)
+print(f"  WiFi: {wifi.lstrip('> ')}")
+
+slots = []
+while time.time() < deadline + 60:
+    r = run(s, "get mqtt.status", 3)
+    if r:
+        slots = re.findall(r"(\d+): (\S+) \((\w+)\)", r)
+        if slots and all(st == "ok" for _, _, st in slots):
+            break
+    time.sleep(3)
+s.close()
+if not slots:
+    print("  MQTT: no broker status reported yet. Check later with 'get mqtt.status'.")
+    sys.exit(4)
+bad = 0
+for num, name, st in slots:
+    ok = st == "ok"
+    bad += 0 if ok else 1
+    print(f"  MQTT slot {num}: {name}  {'connected' if ok else 'NOT connected (' + st + ')'}")
+sys.exit(4 if bad else 0)
 SERIAL_EOF
 
 # ---------------------------------------------------------------------------
@@ -972,18 +1028,35 @@ if [[ "$ROLE" != "companion" ]]; then
     echo
     echo -e "${YELLOW}Applying settings over USB...${NC}"
     export CONFIG_CMDS
-    if docker run --rm \
+    CONFIG_RC=0
+    docker run --rm \
         --entrypoint python3 \
         --device "${FLASH_PORT}:${FLASH_PORT}" \
         -e CONFIG_CMDS \
+        -e CHECK_STATUS="$IS_OBSERVER" \
         "$IMAGE_TAG" \
-        /serial_config.py "$FLASH_PORT"; then
-        echo -e "${GREEN}  Settings applied; the device is rebooting.${NC}"
-    else
-        echo -e "${RED}  Some settings may not have been applied (see above).${NC}"
-        echo "  Connect a serial terminal at 115200 baud (or use the web config tool)"
-        echo "  and run the failed commands by hand, then 'reboot'."
-    fi
+        /serial_config.py "$FLASH_PORT" || CONFIG_RC=$?
+    case "$CONFIG_RC" in
+        0)
+            if [[ "$IS_OBSERVER" == "1" ]]; then
+                echo -e "${GREEN}  Settings applied. The observer is on WiFi and uploading.${NC}"
+            else
+                echo -e "${GREEN}  Settings applied; the device is rebooting.${NC}"
+            fi
+            ;;
+        3)
+            echo -e "${RED}  Settings applied, but the observer did not join WiFi (see above).${NC}"
+            ;;
+        4)
+            echo -e "${YELLOW}  Settings applied and WiFi is up, but not every broker connected yet.${NC}"
+            echo "  Brokers can take a few minutes; re-check with 'get mqtt.status'."
+            ;;
+        *)
+            echo -e "${RED}  Some settings may not have been applied (see above).${NC}"
+            echo "  Connect a serial terminal at 115200 baud (or use the web config tool)"
+            echo "  and run the failed commands by hand, then 'reboot'."
+            ;;
+    esac
     export -n CONFIG_CMDS
     unset CONFIG_CMDS
 fi

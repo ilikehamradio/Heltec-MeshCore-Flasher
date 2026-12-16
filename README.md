@@ -94,7 +94,7 @@ For a **companion**:
 
 3. **Connection mode:** WiFi + Bluetooth, Bluetooth only, or WiFi only
 4. **LoRa region:** the frequency band for your country
-5. **WiFi SSID and password:** only when the mode uses WiFi. The password is masked as you type.
+5. **WiFi SSID and password:** only when the mode uses WiFi. The password is masked as you type. The Heltec supports 2.4 GHz WiFi only.
 6. **Bluetooth PIN:** only when the mode uses Bluetooth. Press Enter for a random PIN shown on the screen, or enter a fixed 6-digit PIN (100000–999999).
 
 For a **repeater or observer**:
@@ -110,7 +110,7 @@ Then:
 8. **Flash:** optionally flash directly to a connected device, after a board check. If exactly one connected port looks like a Heltec (a CP2102 for the V3, the ESP32-S3's built-in USB for the V4), it is used automatically. Otherwise you choose from a list where likely Heltecs are marked.
 9. **Full chip erase:** optionally wipe the device before flashing
 
-For a repeater or observer, the script applies your settings over USB after flashing: name, admin password, location, radio, repeat on/off, and the observer's WiFi, region code, brokers and timezone. Then it reboots the device. Your settings therefore take effect even if you don't erase the old config. The same values are also built in as defaults for a freshly erased device. WiFi, repeat on/off and the coding rate are not built in, so set them from the CLI if you flash with another tool.
+For a repeater or observer, the script applies your settings over USB after flashing: name, admin password, location, radio, repeat on/off, and the observer's WiFi, region code, brokers and timezone. Then it reboots the device. Your settings therefore take effect even if you don't erase the old config. For an observer, the script then waits up to about two minutes and reports whether the node joined WiFi and whether each MQTT broker connected. The same values are also built in as defaults for a freshly erased device. WiFi, repeat on/off and the coding rate are not built in, so set them from the CLI if you flash with another tool.
 
 The observer firmware has no build for the Heltec V4 with TFT display (the V4 R8 TFT is supported). A Heltec V3 without PSRAM can hold at most two TLS (`wss://` or `mqtts://`) broker connections. TennMesh and NashMesh use plain MQTT, so they don't count toward that limit.
 
